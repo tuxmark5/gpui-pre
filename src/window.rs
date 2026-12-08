@@ -1474,6 +1474,7 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    pub(crate) element_transformation: TransformationMatrix,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -2682,6 +2683,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            element_transformation: TransformationMatrix::unit(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
@@ -4915,6 +4917,43 @@ impl Window {
         }
     }
 
+    /// penguin: paints `f`'s glyphs and static SVGs through `transformation`, composed inside the
+    /// current one. The matrix maps scaled (device) pixels, about the window's origin: a rotation
+    /// keeps glyphs on the pixel grid when it maps whole pixels to whole pixels. Layout, hit
+    /// testing, quads (underlines, strikethroughs, backgrounds), images, emoji and animated SVGs
+    /// ignore it, and transformed glyphs lose subpixel antialiasing. Paint phase only.
+    pub fn with_transformation<R>(
+        &mut self,
+        transformation: TransformationMatrix,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+
+        let previous = self.element_transformation;
+        self.element_transformation = previous.compose(transformation);
+        let result = f(self);
+        self.element_transformation = previous;
+        result
+    }
+
+    /// penguin: the transformation [`Self::with_transformation`] set, unit outside one.
+    pub fn transformation(&self) -> TransformationMatrix {
+        self.element_transformation
+    }
+
+    /// penguin: where `bounds` lands on the window once transformed, for culling against the
+    /// content mask.
+    pub(crate) fn transformed_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        if self.element_transformation == TransformationMatrix::unit() {
+            return bounds;
+        }
+
+        let scale_factor = self.scale_factor();
+        self.element_transformation
+            .transform_bounds(bounds.scale(scale_factor))
+            .map(|value| px(value.0 / scale_factor))
+    }
+
     /// Updates the global element offset relative to the current offset. This is used to implement
     /// scrolling. This method should only be called during the prepaint phase of element drawing.
     pub fn with_element_offset<R>(
@@ -5623,7 +5662,10 @@ impl Window {
             (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
+        // penguin: subpixel AA assumes the RGB stripes run along the glyph's x axis
+        let transformation = self.element_transformation;
+        let subpixel_rendering = transformation == TransformationMatrix::unit()
+            && self.should_use_subpixel_rendering(font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
             font_id,
@@ -5659,7 +5701,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation,
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -5669,7 +5711,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation,
                 });
             }
         }
@@ -5826,6 +5868,11 @@ impl Window {
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
 
+        // penguin: an animation sets the matrix anew on every present, losing the outer one
+        let transformation = match animation {
+            Some(_) => transformation,
+            None => self.element_transformation.compose(transformation),
+        };
         let sprite = MonochromeSprite {
             order: 0,
             animation: SpriteAnimationId::NONE,
